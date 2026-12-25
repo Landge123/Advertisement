@@ -56,39 +56,40 @@ export default function ContactsPage() {
     name: '', description: '',
   })
 
-  async function loadData() {
+  function loadData() {
+    return Promise.all([
+      (async () => {
+        const result: Contact[] = []
+        const pageSize = 100
+        let skip = 0
+
+        while (true) {
+          const response = await api.get('/api/v1/contacts/', {
+            params: { skip, limit: pageSize },
+          })
+          const page = rows<Contact>(response.data)
+          result.push(...page)
+
+          if (page.length < pageSize) break
+          skip += page.length
+        }
+
+        return result
+      })(),
+      api.get('/api/v1/contact-lists/'),
+    ])
+      .then(([allContacts, listResponse]) => {
+        setContacts(allContacts)
+        setLists(rows<ContactList>(listResponse.data))
+      })
+      .catch((err) => setError(getApiError(err)))
+      .finally(() => setLoading(false))
+  }
+
+  function refreshData() {
     setLoading(true)
     setError('')
-    try {
-      const [allContacts, listResponse] = await Promise.all([
-        (async () => {
-          const result: Contact[] = []
-          const pageSize = 100
-          let skip = 0
-
-          while (true) {
-            const response = await api.get('/api/v1/contacts/', {
-              params: { skip, limit: pageSize },
-            })
-            const page = rows<Contact>(response.data)
-            result.push(...page)
-
-            if (page.length < pageSize) break
-            skip += page.length
-          }
-
-          return result
-        })(),
-        api.get('/api/v1/contact-lists/'),
-      ])
-
-      setContacts(allContacts)
-      setLists(rows<ContactList>(listResponse.data))
-    } catch (err) {
-      setError(getApiError(err))
-    } finally {
-      setLoading(false)
-    }
+    return loadData()
   }
 
   useEffect(() => {
@@ -156,7 +157,7 @@ export default function ContactsPage() {
         setNotice('Contact created successfully.')
       }
       setShowContactForm(false)
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -171,7 +172,7 @@ export default function ContactsPage() {
         is_active: !contact.is_active,
       })
       setNotice(`Contact ${contact.is_active ? 'deactivated' : 'activated'}.`)
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     }
@@ -183,7 +184,7 @@ export default function ContactsPage() {
     try {
       await api.delete(`/api/v1/contacts/${contact.id}`)
       setNotice('Contact deleted.')
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     }
@@ -201,7 +202,7 @@ export default function ContactsPage() {
       setListForm({ name: '', description: '' })
       setShowListForm(false)
       setNotice('Contact list created successfully.')
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -250,7 +251,7 @@ export default function ContactsPage() {
           <p>Manage your audience and organize contacts into targeted lists.</p>
         </div>
         <div className="module-actions">
-          <button className="secondary-button" onClick={() => void loadData()} disabled={loading}>
+          <button className="secondary-button" onClick={() => void refreshData()} disabled={loading}>
             <RefreshCw size={15} /> Refresh
           </button>
           <button className="secondary-button" onClick={() => setShowImportModal(true)}>
@@ -383,7 +384,7 @@ export default function ContactsPage() {
         <ContactImportModal
           lists={lists}
           onClose={() => setShowImportModal(false)}
-          onImported={(message) => { setNotice(message); void loadData() }}
+          onImported={(message) => { setNotice(message); void refreshData() }}
         />
       )}
 

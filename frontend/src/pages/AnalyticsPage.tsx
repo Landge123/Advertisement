@@ -75,59 +75,66 @@ function formatDate(value: string) {
   })
 }
 
+async function fetchAnalytics() {
+  const campaignResponse = await api.get<Campaign[]>(
+    '/api/v1/campaigns/?limit=100'
+  )
+
+  const campaigns = campaignResponse.data
+
+  const analyticsResults = await Promise.all(
+    campaigns.map(async (campaign) => {
+      try {
+        const response = await api.get<CampaignAnalytics>(
+          `/api/v1/analytics/campaigns/${campaign.id}`
+        )
+
+        return {
+          campaign,
+          analytics: response.data,
+        } satisfies CampaignResult
+      } catch {
+        return null
+      }
+    })
+  )
+
+  const validResults = analyticsResults.filter(
+    (item): item is CampaignResult => item !== null
+  )
+
+  return { validResults, partial: validResults.length !== campaigns.length }
+}
+
 function AnalyticsPage() {
   const [results, setResults] = useState<CampaignResult[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [partialError, setPartialError] = useState(false)
-  const [refreshKey, setRefreshKey] = useState(0)
 
-  const loadAnalytics = useCallback(async () => {
+  const loadAnalytics = useCallback(() => {
+    return fetchAnalytics()
+      .then(({ validResults, partial }) => {
+        setResults(validResults)
+        setPartialError(partial)
+      })
+      .catch((err) => {
+        setError(getApiError(err))
+        setResults([])
+      })
+      .finally(() => setLoading(false))
+  }, [])
+
+  function refreshAnalytics() {
     setLoading(true)
     setError('')
     setPartialError(false)
-
-    try {
-      const campaignResponse = await api.get<Campaign[]>(
-        '/api/v1/campaigns/?limit=100'
-      )
-
-      const campaigns = campaignResponse.data
-
-      const analyticsResults = await Promise.all(
-        campaigns.map(async (campaign) => {
-          try {
-            const response = await api.get<CampaignAnalytics>(
-              `/api/v1/analytics/campaigns/${campaign.id}`
-            )
-
-            return {
-              campaign,
-              analytics: response.data,
-            } satisfies CampaignResult
-          } catch {
-            return null
-          }
-        })
-      )
-
-      const validResults = analyticsResults.filter(
-        (item): item is CampaignResult => item !== null
-      )
-
-      setResults(validResults)
-      setPartialError(validResults.length !== campaigns.length)
-    } catch (err) {
-      setError(getApiError(err))
-      setResults([])
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+    void loadAnalytics()
+  }
 
   useEffect(() => {
     void loadAnalytics()
-  }, [loadAnalytics, refreshKey])
+  }, [loadAnalytics])
 
   const totals = useMemo(() => {
     return results.reduce(
@@ -214,7 +221,7 @@ function AnalyticsPage() {
 
         <button
           className="analytics-refresh"
-          onClick={() => setRefreshKey((value) => value + 1)}
+          onClick={refreshAnalytics}
           type="button"
         >
           <RefreshCw size={16} />

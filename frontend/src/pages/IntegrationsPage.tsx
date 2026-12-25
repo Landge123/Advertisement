@@ -53,31 +53,31 @@ export default function IntegrationsPage() {
     integrated_number: '',
   })
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(() => {
+    return Promise.all([
+      api.get<Channel[]>('/api/v1/channels/'),
+      api.get<ProviderAccount[]>('/api/v1/provider-accounts/'),
+    ])
+      .then(([channelResponse, accountResponse]) => {
+        setChannels(channelResponse.data)
+        setAccounts(accountResponse.data)
+
+        if (channelResponse.data.length) {
+          setAccountForm((current) => ({
+            ...current,
+            channel_id: current.channel_id || channelResponse.data[0].id,
+          }))
+        }
+      })
+      .catch((err) => setError(getApiError(err)))
+      .finally(() => setLoading(false))
+  }, [])
+
+  function refreshData() {
     setLoading(true)
     setError('')
-
-    try {
-      const [channelResponse, accountResponse] = await Promise.all([
-        api.get<Channel[]>('/api/v1/channels/'),
-        api.get<ProviderAccount[]>('/api/v1/provider-accounts/'),
-      ])
-
-      setChannels(channelResponse.data)
-      setAccounts(accountResponse.data)
-
-      if (!accountForm.channel_id && channelResponse.data.length) {
-        setAccountForm((current) => ({
-          ...current,
-          channel_id: channelResponse.data[0].id,
-        }))
-      }
-    } catch (err) {
-      setError(getApiError(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [accountForm.channel_id])
+    return loadData()
+  }
 
   useEffect(() => {
     void loadData()
@@ -98,7 +98,7 @@ export default function IntegrationsPage() {
 
       setNotice('Channel created successfully.')
       setShowChannelForm(false)
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -138,7 +138,7 @@ export default function IntegrationsPage() {
 
       setNotice('Provider account created successfully.')
       setShowAccountForm(false)
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -165,7 +165,7 @@ export default function IntegrationsPage() {
           ? 'Channel activated.'
           : 'Channel deactivated.',
       )
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     }
@@ -192,7 +192,7 @@ export default function IntegrationsPage() {
           ? 'Provider account activated.'
           : 'Provider account deactivated.',
       )
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     }
@@ -212,7 +212,7 @@ export default function IntegrationsPage() {
 
         <button
           className="integration-refresh"
-          onClick={() => void loadData()}
+          onClick={() => void refreshData()}
           disabled={loading}
         >
           <RefreshCw size={16} />

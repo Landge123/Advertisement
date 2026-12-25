@@ -60,6 +60,7 @@ interface AuthContextValue {
   loading: boolean
   signIn: (email: string, password: string) => Promise<void>
   signOut: () => void
+  updateUser: (account: AuthUser) => void
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -76,13 +77,10 @@ function useAuth() {
 
 function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(() => Boolean(getStoredToken()))
 
   useEffect(() => {
-    if (!getStoredToken()) {
-      setLoading(false)
-      return
-    }
+    if (!getStoredToken()) return
 
     getCurrentUser()
       .then(setUser)
@@ -110,8 +108,12 @@ async function signIn(email: string, password: string) {
     setUser(null)
   }
 
+  function updateUser(account: AuthUser) {
+    setUser((current) => current?.id === account.id ? account : current)
+  }
+
   return (
-    <AuthContext.Provider value={{ user, loading, signIn, signOut }}>
+    <AuthContext.Provider value={{ user, loading, signIn, signOut, updateUser }}>
       {children}
     </AuthContext.Provider>
   )
@@ -396,9 +398,12 @@ function DashboardPage() {
     error: '',
   })
 
-  async function loadDashboard() {
+  function refreshDashboard() {
     setData((previous) => ({ ...previous, loading: true, error: '' }))
+    void loadDashboard()
+  }
 
+  async function loadDashboard() {
     const [campaignResult, deliveryResult, apiHealthResult, readinessResult] =
       await Promise.allSettled([
         api.get('/api/v1/campaigns/'),
@@ -495,7 +500,7 @@ function DashboardPage() {
         <button
           className="secondary-button"
           type="button"
-          onClick={() => void loadDashboard()}
+          onClick={refreshDashboard}
           disabled={data.loading}
         >
           <RefreshCw size={16} className={data.loading ? 'spin' : ''} />
@@ -746,7 +751,7 @@ function SystemStatus({
 }
 
 function ProtectedRoutes() {
-  const { user, loading, signOut } = useAuth()
+  const { user, loading, signOut, updateUser } = useAuth()
 
   if (loading) return <LoadingScreen />
 
@@ -763,7 +768,7 @@ function ProtectedRoutes() {
         <Route path="campaigns" element={<CampaignsPage />} />
         <Route path="integrations" element={<IntegrationsPage />} />
         <Route path="analytics" element={<AnalyticsPage />} />
-        <Route path="settings" element={<SettingsPage user={user} onSignOut={signOut} />} />
+        <Route path="settings" element={<SettingsPage user={user} onRefresh={updateUser} onSignOut={signOut} />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/" replace />} />

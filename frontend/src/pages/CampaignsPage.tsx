@@ -117,27 +117,27 @@ export default function CampaignsPage() {
     template_language: 'en',
   })
 
-  async function loadData() {
+  function loadData() {
+    return Promise.all([
+      api.get('/api/v1/campaigns/'),
+      api.get('/api/v1/contact-lists/'),
+      api.get('/api/v1/channels/'),
+      api.get('/api/v1/provider-accounts/'),
+    ])
+      .then(([campaignResponse, listResponse, channelResponse, accountResponse]) => {
+        setCampaigns(rows<Campaign>(campaignResponse.data))
+        setLists(rows<ContactList>(listResponse.data))
+        setChannels(rows<Channel>(channelResponse.data))
+        setAccounts(rows<ProviderAccount>(accountResponse.data))
+      })
+      .catch((err) => setError(getApiError(err)))
+      .finally(() => setLoading(false))
+  }
+
+  function refreshData() {
     setLoading(true)
     setError('')
-    try {
-      const [campaignResponse, listResponse, channelResponse, accountResponse] =
-        await Promise.all([
-          api.get('/api/v1/campaigns/'),
-          api.get('/api/v1/contact-lists/'),
-          api.get('/api/v1/channels/'),
-          api.get('/api/v1/provider-accounts/'),
-        ])
-
-      setCampaigns(rows<Campaign>(campaignResponse.data))
-      setLists(rows<ContactList>(listResponse.data))
-      setChannels(rows<Channel>(channelResponse.data))
-      setAccounts(rows<ProviderAccount>(accountResponse.data))
-    } catch (err) {
-      setError(getApiError(err))
-    } finally {
-      setLoading(false)
-    }
+    return loadData()
   }
 
   useEffect(() => {
@@ -215,7 +215,7 @@ export default function CampaignsPage() {
       await api.post('/api/v1/campaigns/', payload)
       setShowForm(false)
       setNotice('Campaign created as a draft. Review recipients before scheduling.')
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -335,7 +335,7 @@ export default function CampaignsPage() {
       })
       setNotice('Campaign scheduled successfully.')
       setScheduleTarget(null)
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -377,7 +377,7 @@ export default function CampaignsPage() {
           ? result.message
           : 'Campaign queued for immediate dispatch.'
       )
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -403,7 +403,7 @@ export default function CampaignsPage() {
           ? result.message
           : 'Dispatch request submitted. Check campaign status and delivery analytics.'
       )
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -422,7 +422,7 @@ export default function CampaignsPage() {
         status: 'cancelled',
       })
       setNotice('Campaign cancelled.')
-      await loadData()
+      await refreshData()
     } catch (err) {
       setError(getApiError(err))
     } finally {
@@ -445,7 +445,7 @@ export default function CampaignsPage() {
           <p>Create, schedule and monitor your messaging campaigns.</p>
         </div>
         <div className="campaign-heading-actions">
-          <button className="secondary-button" onClick={() => void loadData()} disabled={loading}>
+          <button className="secondary-button" onClick={() => void refreshData()} disabled={loading}>
             <RefreshCw size={16} /> Refresh
           </button>
           <button className="primary-button" onClick={openCreateForm}>

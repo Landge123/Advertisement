@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react'
+﻿import { useState } from 'react'
 import {
   AlertCircle,
   CheckCircle2,
@@ -19,21 +19,18 @@ import {
 
 interface SettingsPageProps {
   user: AuthUser | null
+  onRefresh: (account: AuthUser) => void
   onSignOut: () => void
 }
 
 export default function SettingsPage({
-  user,
+  user: account,
+  onRefresh,
   onSignOut,
 }: SettingsPageProps) {
-  const [account, setAccount] = useState<AuthUser | null>(user)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null)
-
-  useEffect(() => {
-    setAccount(user)
-  }, [user])
 
   async function refreshAccount() {
     setRefreshing(true)
@@ -41,7 +38,7 @@ export default function SettingsPage({
 
     try {
       const currentUser = await getCurrentUser()
-      setAccount(currentUser)
+      onRefresh(currentUser)
       setLastRefreshed(new Date())
     } catch (err) {
       setError(getApiError(err))
