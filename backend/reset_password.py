@@ -1,14 +1,16 @@
+from getpass import getpass
+
 from sqlalchemy import select
 
-from app.backend.app.core.database import SessionLocal
-from app.backend.app.core.security import hash_password
-from app.backend.app.models.user import User
+from app.core.database import SessionLocal
+from app.core.security import hash_password
+from app.models.user import User
 
 email = input("Registered email: ").strip().lower()
-new_password = input("Enter new password: ")
-confirm_password = input("Confirm new password: ")
-if len(new_password) < 8:
-    raise SystemExit("Password must contain at least 8 characters.")
+new_password = getpass("Enter new password: ")
+confirm_password = getpass("Confirm new password: ")
+if not 8 <= len(new_password) <= 128:
+    raise SystemExit("Password must contain 8 to 128 characters.")
 
 if new_password != confirm_password:
     raise SystemExit("Passwords do not match.")
@@ -22,7 +24,6 @@ try:
         raise SystemExit("User not found. Check the registered email.")
 
     user.hashed_password = hash_password(new_password)
-    user.is_active = True
 
     db.commit()
 

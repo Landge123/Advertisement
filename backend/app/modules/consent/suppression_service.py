@@ -14,13 +14,24 @@ def add_to_suppression_list(
     channel_id,
     reason: str,
     source: str,
+    user_id,
 ) -> Suppression:
-    contact = db.get(Contact, contact_id)
+    contact = db.scalar(
+        select(Contact).where(
+            Contact.id == contact_id,
+            Contact.user_id == user_id,
+        )
+    )
 
     if not contact:
         raise ValueError("Contact not found")
 
-    channel = db.get(Channel, channel_id)
+    channel = db.scalar(
+        select(Channel).where(
+            Channel.id == channel_id,
+            Channel.user_id == user_id,
+        )
+    )
 
     if not channel:
         raise ValueError("Channel not found")
@@ -60,10 +71,14 @@ def add_to_suppression_list(
 
 def get_suppression_records(
     db: Session,
+    user_id,
     contact_id=None,
 ) -> list[Suppression]:
-    query = select(Suppression).order_by(
-        Suppression.added_at.desc()
+    query = (
+        select(Suppression)
+        .join(Contact, Contact.id == Suppression.contact_id)
+        .where(Contact.user_id == user_id)
+        .order_by(Suppression.added_at.desc())
     )
 
     if contact_id is not None:
@@ -78,11 +93,17 @@ def remove_from_suppression_list(
     db: Session,
     contact_id,
     channel_id,
+    user_id,
 ) -> None:
     suppression = db.scalar(
-        select(Suppression).where(
+        select(Suppression)
+        .join(Contact, Contact.id == Suppression.contact_id)
+        .join(Channel, Channel.id == Suppression.channel_id)
+        .where(
             Suppression.contact_id == contact_id,
             Suppression.channel_id == channel_id,
+            Contact.user_id == user_id,
+            Channel.user_id == user_id,
         )
     )
 
@@ -97,10 +118,18 @@ def is_contact_suppressed(
     db: Session,
     contact_id,
     channel_id,
+    user_id,
 ) -> bool:
-    query = select(Suppression.id).where(
-        Suppression.contact_id == contact_id,
-        Suppression.channel_id == channel_id,
+    query = (
+        select(Suppression.id)
+        .join(Contact, Contact.id == Suppression.contact_id)
+        .join(Channel, Channel.id == Suppression.channel_id)
+        .where(
+            Suppression.contact_id == contact_id,
+            Suppression.channel_id == channel_id,
+            Contact.user_id == user_id,
+            Channel.user_id == user_id,
+        )
     )
 
     return db.scalar(query) is not None

@@ -1,7 +1,7 @@
-import uuid
+﻿import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, String, Index
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -15,6 +15,13 @@ class Contact(Base):
         UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
 
     full_name: Mapped[str | None] = mapped_column(
@@ -59,7 +66,8 @@ class Contact(Base):
 
     __table_args__ = (
         Index(
-            "uq_contacts_phone_number",
+            "uq_contacts_user_phone_number",
+            "user_id",
             "phone_number",
             unique=True,
             postgresql_where=phone_number.is_not(None),

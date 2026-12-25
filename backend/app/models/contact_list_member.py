@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
-
+from sqlalchemy import DateTime, ForeignKey, UniqueConstraint, Index
 
 class ContactListMember(Base):
     __tablename__ = "contact_list_members"
@@ -40,5 +40,10 @@ class ContactListMember(Base):
             "contact_id",
             "contact_list_id",
             name="uq_contact_list_membership",
+        ),
+        Index(
+            "ix_contact_list_members_list_contact",
+            "contact_list_id",
+            "contact_id",
         ),
     )

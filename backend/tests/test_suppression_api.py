@@ -1,4 +1,4 @@
-
+﻿
 import uuid
 
 import pytest
@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.main import app
+from app.core.jwt import decode_access_token
 from app.core.database import engine, get_db
 from app.models.channel import Channel
 
@@ -76,6 +77,8 @@ def auth_headers(client):
 
 @pytest.fixture
 def suppression_resources(client, db_session, auth_headers):
+    user_id = uuid.UUID(decode_access_token(auth_headers['Authorization'].removeprefix('Bearer '))['sub'])
+
     phone = "9" + str(
         uuid.uuid4().int % 1_000_000_000
     ).zfill(9)
@@ -92,6 +95,7 @@ def suppression_resources(client, db_session, auth_headers):
     assert contact_response.status_code == 201
 
     channel = Channel(
+        user_id=user_id,
         name=f"Suppression WhatsApp {uuid.uuid4().hex[:8]}",
         channel_type="messaging",
         provider_name="msg91",

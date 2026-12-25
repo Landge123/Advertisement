@@ -1,5 +1,4 @@
-
-from uuid import UUID
+﻿from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -22,7 +21,6 @@ from app.schemas.contact import (
 router = APIRouter(
     prefix="/contacts",
     tags=["Contacts"],
-    dependencies=[Depends(get_current_user)],
 )
 
 
@@ -34,9 +32,10 @@ router = APIRouter(
 def create_new_contact(
     contact_data: ContactCreate,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
     try:
-        return create_contact(db, contact_data)
+        return create_contact(db, contact_data, current_user.id)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -50,16 +49,24 @@ def list_contacts(
     limit: int = Query(default=50, ge=1, le=100),
     search: str | None = None,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    return get_contacts(db, skip, limit, search)
+    return get_contacts(
+        db,
+        current_user.id,
+        skip,
+        limit,
+        search,
+    )
 
 
 @router.get("/{contact_id}", response_model=ContactResponse)
 def read_contact(
     contact_id: UUID,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    contact = get_contact(db, contact_id)
+    contact = get_contact(db, contact_id, current_user.id)
 
     if not contact or not contact.is_active:
         raise HTTPException(
@@ -75,10 +82,13 @@ def edit_contact(
     contact_id: UUID,
     update_data: ContactUpdate,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    contact = get_contact(db, contact_id)
+    contact = get_contact(db, contact_id, current_user.id)
 
-    if not contact or not contact.is_active:
+    # Inactive contacts must remain editable so they can be reactivated.
+    # get_contact is scoped to the current user's workspace.
+    if not contact:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Contact not found",
@@ -97,8 +107,9 @@ def edit_contact(
 def remove_contact(
     contact_id: UUID,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    contact = get_contact(db, contact_id)
+    contact = get_contact(db, contact_id, current_user.id)
 
     if not contact or not contact.is_active:
         raise HTTPException(

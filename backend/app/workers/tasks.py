@@ -1,4 +1,5 @@
 ﻿
+import logging
 from uuid import UUID
 
 from app.workers.celery_app import celery_app
@@ -6,7 +7,11 @@ from app.workers.celery_app import celery_app
 from app.modules.campaigns.delivery_service import (
     run_campaign_delivery,
     recover_stale_deliveries,
+    reconcile_running_campaigns,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 @celery_app.task(name="app.workers.tasks.health_check")
@@ -23,13 +28,6 @@ def health_check():
     max_retries=0,
 )
 def send_campaign(self, campaign_id: str):
-    """
-    Execute a campaign's pending deliveries.
-
-    Automatic retries remain disabled because provider timeouts can
-    leave actual message delivery outcomes uncertain.
-    """
-
     return run_campaign_delivery(UUID(campaign_id))
 
 
@@ -38,10 +36,12 @@ def send_campaign(self, campaign_id: str):
     max_retries=0,
 )
 def recover_stale_deliveries_task():
-    """
-    Mark deliveries stuck in processing as unknown.
-
-    This task does not resend messages.
-    """
-
     return recover_stale_deliveries()
+
+
+@celery_app.task(
+    name="app.workers.tasks.reconcile_running_campaigns",
+    max_retries=0,
+)
+def reconcile_running_campaigns_task():
+    return reconcile_running_campaigns()

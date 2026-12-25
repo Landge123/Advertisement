@@ -1,6 +1,6 @@
-import uuid
+﻿import uuid
 
-from sqlalchemy import Boolean, String
+from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -16,9 +16,15 @@ class Channel(Base):
         default=uuid.uuid4,
     )
 
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+
     name: Mapped[str] = mapped_column(
         String(50),
-        unique=True,
         nullable=False,
     )
 
@@ -42,4 +48,12 @@ class Channel(Base):
         JSONB,
         default=dict,
         nullable=False,
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "name",
+            name="uq_channels_user_name",
+        ),
     )

@@ -4,10 +4,14 @@ from uuid import UUID
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.main import app
+from app.core.jwt import decode_access_token
+from app.core.config import settings
+from app.core.credential_encryption import encrypt_provider_credentials
 from app.core.database import engine, get_db
 from app.models.channel import Channel
 from app.models.contact_list import ContactList
@@ -81,13 +85,19 @@ def auth_headers(client):
 
 
 @pytest.fixture
-def campaign_resources(db_session):
+def campaign_resources(db_session, auth_headers, monkeypatch):
+    test_key = Fernet.generate_key().decode('ascii')
+    monkeypatch.setattr(settings, 'MSG91_CREDENTIALS_ENCRYPTION_KEY', test_key)
+    user_id = uuid.UUID(decode_access_token(auth_headers['Authorization'].removeprefix('Bearer '))['sub'])
+
     contact_list = ContactList(
+        user_id=user_id,
         name=f"Campaign List {uuid.uuid4().hex[:8]}",
         description="Campaign API test list",
     )
 
     channel = Channel(
+        user_id=user_id,
         name=f"WhatsApp {uuid.uuid4().hex[:8]}",
         channel_type="messaging",
         provider_name="msg91",
@@ -99,10 +109,14 @@ def campaign_resources(db_session):
     db_session.flush()
 
     provider_account = ProviderAccount(
+        user_id=user_id,
         channel_id=channel.id,
         provider_key="msg91",
         display_name="Test MSG91 Account",
-        config={},
+        config=encrypt_provider_credentials({
+            "authkey": "test-msg91-auth-key",
+            "integrated_number": "919876543210",
+        }),
         is_active=True,
     )
 
@@ -340,18 +354,21 @@ def recipient_resources(
         ),
     )
 
-    # Give the contact valid WhatsApp consent.
-    consent = ConsentRecord(
-        contact_id=contact_id,
-        channel_id=uuid.UUID(
-            campaign_resources["channel_id"]
-        ),
-        status="granted",
-        source="test",
-        metadata_json={},
+    # Reuse consent created by the contact API.
+    consent = db_session.scalar(
+        select(ConsentRecord).where(
+            ConsentRecord.contact_id == contact_id,
+            ConsentRecord.channel_id == uuid.UUID(
+                campaign_resources["channel_id"]
+            ),
+            ConsentRecord.status == "granted",
+            ConsentRecord.revoked_at.is_(None),
+        )
     )
 
-    db_session.add_all([membership, consent])
+    assert consent is not None
+
+    db_session.add(membership)
     db_session.flush()
 
     return {
@@ -359,6 +376,59 @@ def recipient_resources(
         "contact_id": contact_id,
         "phone_number": phone_number,
     }
+
+
+def test_dispatch_campaign_now_queues_eligible_draft(
+    client,
+    auth_headers,
+    recipient_resources,
+    monkeypatch,
+):
+    queued = []
+    monkeypatch.setattr(
+        "app.api.v1.campaigns.send_campaign.delay",
+        lambda campaign_id: queued.append(campaign_id),
+    )
+
+    campaign_id = recipient_resources["campaign"]["id"]
+    response = client.post(
+        f"/api/v1/campaigns/{campaign_id}/dispatch-now",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["status"] == "running"
+    assert data["eligible_count"] == 1
+    assert queued == [campaign_id]
+
+
+def test_dispatch_campaign_now_rejects_zero_eligible_recipients(
+    client,
+    auth_headers,
+    campaign_resources,
+    monkeypatch,
+):
+    queued = []
+    monkeypatch.setattr(
+        "app.api.v1.campaigns.send_campaign.delay",
+        lambda campaign_id: queued.append(campaign_id),
+    )
+
+    campaign = create_test_campaign(
+        client,
+        auth_headers,
+        campaign_resources,
+    )
+
+    response = client.post(
+        f"/api/v1/campaigns/{campaign['id']}/dispatch-now",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 400
+    assert "no eligible recipients" in response.json()["detail"].lower()
+    assert queued == []
 
 
 def test_preview_campaign_recipients_marks_valid_contact_eligible(
@@ -421,6 +491,17 @@ def test_preview_excludes_contact_without_consent(
     assert contact_response.status_code == 201, contact_response.text
 
     contact_id = uuid.UUID(contact_response.json()["id"])
+
+    # Remove automatic consent only inside this test transaction.
+    db_session.query(ConsentRecord).filter_by(
+        contact_id=contact_id,
+        channel_id=uuid.UUID(
+            campaign_resources["channel_id"]
+        ),
+    ).delete(synchronize_session=False)
+
+    db_session.flush()
+
 
     db_session.add(
         ContactListMember(
@@ -786,6 +867,9 @@ def get_delivery(db_session, campaign_id, contact_id):
 
 
 class SuccessfulMSG91Client:
+    def __init__(self, config=None):
+        self.config = config
+
     async def send_template(self, request):
         return {
             "status": "success",
@@ -794,11 +878,17 @@ class SuccessfulMSG91Client:
 
 
 class RejectedMSG91Client:
+    def __init__(self, config=None):
+        self.config = config
+
     async def send_template(self, request):
         raise MSG91APIError("MSG91 rejected the request.")
 
 
 class TimeoutMSG91Client:
+    def __init__(self, config=None):
+        self.config = config
+
     async def send_template(self, request):
         raise MSG91ConnectionError("MSG91 request timed out.")
 
@@ -1216,3 +1306,447 @@ def test_stale_processing_delivery_becomes_unknown(
 
     db_session.refresh(delivery)
     assert delivery.status == "unknown"
+
+
+def test_campaign_cannot_be_accessed_or_modified_by_another_user(
+    client,
+    auth_headers,
+    campaign_resources,
+):
+    # User A creates a campaign.
+    campaign = create_test_campaign(
+        client,
+        auth_headers,
+        campaign_resources,
+    )
+    campaign_id = campaign["id"]
+
+    # Register and authenticate User B.
+    email = f"other_campaign_{uuid.uuid4().hex[:10]}@example.com"
+    password = "TestPassword123!"
+
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "full_name": "Other Campaign Workspace User",
+            "password": password,
+        },
+    )
+    assert registered.status_code == 201, registered.text
+
+    logged_in = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+
+    other_headers = {
+        "Authorization": f"Bearer {logged_in.json()['access_token']}"
+    }
+
+    # User B must not see User A's campaign in their collection.
+    list_response = client.get(
+        "/api/v1/campaigns/",
+        headers=other_headers,
+    )
+    assert list_response.status_code == 200, list_response.text
+    assert all(item["id"] != campaign_id for item in list_response.json())
+
+    # User B must not read the campaign.
+    assert client.get(
+        f"/api/v1/campaigns/{campaign_id}",
+        headers=other_headers,
+    ).status_code == 404
+
+    # User B must not change its status.
+    assert client.patch(
+        f"/api/v1/campaigns/{campaign_id}/status",
+        headers=other_headers,
+        json={"status": "cancelled"},
+    ).status_code == 404
+
+    # User B must not change its schedule.
+    scheduled_at = (
+        datetime.now(timezone.utc) + timedelta(days=1)
+    ).isoformat()
+
+    assert client.patch(
+        f"/api/v1/campaigns/{campaign_id}/schedule",
+        headers=other_headers,
+        json={
+            "scheduled_at": scheduled_at,
+            "timezone": "Asia/Kolkata",
+        },
+    ).status_code == 404
+
+    # User B must not preview another user's recipients.
+    assert client.get(
+        f"/api/v1/campaigns/{campaign_id}/recipients/preview",
+        headers=other_headers,
+    ).status_code == 404
+
+    # User B must not dispatch another user's campaign.
+    assert client.post(
+        f"/api/v1/campaigns/{campaign_id}/dispatch",
+        headers=other_headers,
+    ).status_code == 404
+
+    # Verify the owner can still read the unchanged campaign.
+    owner_read = client.get(
+        f"/api/v1/campaigns/{campaign_id}",
+        headers=auth_headers,
+    )
+    assert owner_read.status_code == 200
+    assert owner_read.json()["id"] == campaign_id
+    assert owner_read.json()["status"] == "draft"
+
+
+def test_campaign_creation_rejects_each_foreign_resource(
+    client,
+    db_session,
+    auth_headers,
+    campaign_resources,
+):
+    # Create User B.
+    email = f"foreign_resources_{uuid.uuid4().hex[:10]}@example.com"
+    password = "TestPassword123!"
+
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "full_name": "Foreign Resource Test User",
+            "password": password,
+        },
+    )
+    assert registered.status_code == 201, registered.text
+
+    logged_in = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+
+    other_headers = {
+        "Authorization": f"Bearer {logged_in.json()['access_token']}"
+    }
+
+    other_user_id = uuid.UUID(
+        decode_access_token(
+            other_headers["Authorization"].removeprefix("Bearer ")
+        )["sub"]
+    )
+
+    # Create User B's own resources.
+    own_list = ContactList(
+        user_id=other_user_id,
+        name=f"Other List {uuid.uuid4().hex[:8]}",
+        description="User B campaign test list",
+    )
+
+    own_channel = Channel(
+        user_id=other_user_id,
+        name=f"Other Channel {uuid.uuid4().hex[:8]}",
+        channel_type="messaging",
+        provider_name="msg91",
+        is_active=True,
+        capabilities={},
+    )
+
+    db_session.add_all([own_list, own_channel])
+    db_session.flush()
+
+    own_provider = ProviderAccount(
+        user_id=other_user_id,
+        channel_id=own_channel.id,
+        provider_key="msg91",
+        display_name="User B Test Provider",
+        config={},
+        is_active=True,
+    )
+
+    db_session.add(own_provider)
+    db_session.flush()
+
+    own_resources = {
+        "contact_list_id": str(own_list.id),
+        "channel_id": str(own_channel.id),
+        "provider_account_id": str(own_provider.id),
+    }
+
+    # Each request uses two User B resources and one User A resource.
+    foreign_resource_cases = [
+        (
+            "contact_list_id",
+            "Contact list not found",
+        ),
+        (
+            "channel_id",
+            "Channel not found or inactive",
+        ),
+        (
+            "provider_account_id",
+            "Provider account not found or inactive",
+        ),
+    ]
+
+    for foreign_field, expected_detail in foreign_resource_cases:
+        payload = campaign_payload(own_resources)
+        payload[foreign_field] = campaign_resources[foreign_field]
+
+        response = client.post(
+            "/api/v1/campaigns/",
+            headers=other_headers,
+            json=payload,
+        )
+
+        assert response.status_code == 400, (
+            f"Foreign {foreign_field} was not rejected: {response.text}"
+        )
+        assert response.json()["detail"] == expected_detail
+
+    # User A's resources remain accessible to User A.
+    owner_list = client.get(
+        "/api/v1/contact-lists/",
+        headers=auth_headers,
+    )
+    assert owner_list.status_code == 200
+
+
+def test_analytics_rejects_campaign_owned_by_another_user(
+    client,
+    auth_headers,
+    campaign_resources,
+):
+    campaign = create_test_campaign(
+        client,
+        auth_headers,
+        campaign_resources,
+    )
+
+    email = f"other_analytics_{uuid.uuid4().hex[:10]}@example.com"
+    password = "TestPassword123!"
+
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "full_name": "Other Analytics User",
+            "password": password,
+        },
+    )
+    assert registered.status_code == 201, registered.text
+
+    logged_in = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+
+    other_headers = {
+        "Authorization": f"Bearer {logged_in.json()['access_token']}"
+    }
+
+    response = client.get(
+        f"/api/v1/analytics/campaigns/{campaign['id']}",
+        headers=other_headers,
+    )
+
+    assert response.status_code == 404
+
+
+def test_delivery_history_is_isolated_between_users(
+    client,
+    db_session,
+    auth_headers,
+    recipient_resources,
+):
+    campaign = recipient_resources["campaign"]
+
+    delivery = Delivery(
+        campaign_id=campaign["id"],
+        contact_id=recipient_resources["contact_id"],
+        status="sent",
+        attempt_count=1,
+        provider_message_id="isolation-test-message",
+        provider_response={},
+    )
+    db_session.add(delivery)
+    db_session.flush()
+
+    email = f"other_delivery_{uuid.uuid4().hex[:10]}@example.com"
+    password = "TestPassword123!"
+
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "full_name": "Other Delivery User",
+            "password": password,
+        },
+    )
+    assert registered.status_code == 201, registered.text
+
+    logged_in = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+
+    other_headers = {
+        "Authorization": f"Bearer {logged_in.json()['access_token']}"
+    }
+
+    # User B's general delivery history must not expose User A's delivery.
+    other_history = client.get(
+        "/api/v1/deliveries/",
+        headers=other_headers,
+    )
+    assert other_history.status_code == 200, other_history.text
+    assert other_history.json()["total"] == 0
+    assert other_history.json()["items"] == []
+
+    # Filtering by User A's campaign ID must not bypass ownership filtering.
+    other_filtered = client.get(
+        f"/api/v1/deliveries/?campaign_id={campaign['id']}",
+        headers=other_headers,
+    )
+    assert other_filtered.status_code == 200, other_filtered.text
+    assert other_filtered.json()["total"] == 0
+    assert other_filtered.json()["items"] == []
+
+    # The owner can still see the delivery and its analytics.
+    owner_history = client.get(
+        f"/api/v1/deliveries/?campaign_id={campaign['id']}",
+        headers=auth_headers,
+    )
+    assert owner_history.status_code == 200, owner_history.text
+    assert owner_history.json()["total"] == 1
+    assert owner_history.json()["items"][0]["id"] == str(delivery.id)
+
+    owner_analytics = client.get(
+        f"/api/v1/analytics/campaigns/{campaign['id']}",
+        headers=auth_headers,
+    )
+    assert owner_analytics.status_code == 200, owner_analytics.text
+    assert owner_analytics.json()["total_deliveries"] == 1
+    assert owner_analytics.json()["sent"] == 1
+
+
+def test_finalize_campaign_fails_with_zero_deliveries(
+    db_session,
+    recipient_resources,
+    delivery_session_binding,
+):
+    campaign = activate_campaign(
+        db_session,
+        recipient_resources["campaign"]["id"],
+    )
+
+    result = delivery_service.finalize_campaign(
+        db_session,
+        campaign,
+    )
+
+    assert result == "failed"
+    assert campaign.status == "failed"
+
+
+def test_finalize_campaign_fails_when_all_deliveries_skipped(
+    db_session,
+    recipient_resources,
+    delivery_session_binding,
+):
+    campaign = activate_campaign(
+        db_session,
+        recipient_resources["campaign"]["id"],
+    )
+
+    delivery_service.prepare_campaign_deliveries(
+        db_session,
+        campaign,
+    )
+
+    delivery = get_delivery(
+        db_session,
+        campaign.id,
+        recipient_resources["contact_id"],
+    )
+
+    delivery.status = "skipped"
+    db_session.flush()
+
+    result = delivery_service.finalize_campaign(
+        db_session,
+        campaign,
+    )
+
+    assert result == "failed"
+    assert campaign.status == "failed"
+
+
+def test_finalize_campaign_fails_when_all_deliveries_failed(
+    db_session,
+    recipient_resources,
+    delivery_session_binding,
+):
+    campaign = activate_campaign(
+        db_session,
+        recipient_resources["campaign"]["id"],
+    )
+
+    delivery_service.prepare_campaign_deliveries(
+        db_session,
+        campaign,
+    )
+
+    delivery = get_delivery(
+        db_session,
+        campaign.id,
+        recipient_resources["contact_id"],
+    )
+
+    delivery.status = "failed"
+    db_session.flush()
+
+    result = delivery_service.finalize_campaign(
+        db_session,
+        campaign,
+    )
+
+    assert result == "failed"
+    assert campaign.status == "failed"
+
+
+def test_finalize_campaign_remains_running_with_processing_deliveries(
+    db_session,
+    recipient_resources,
+    delivery_session_binding,
+):
+    campaign = activate_campaign(
+        db_session,
+        recipient_resources["campaign"]["id"],
+    )
+
+    delivery_service.prepare_campaign_deliveries(
+        db_session,
+        campaign,
+    )
+
+    delivery = get_delivery(
+        db_session,
+        campaign.id,
+        recipient_resources["contact_id"],
+    )
+
+    delivery.status = "processing"
+    db_session.flush()
+
+    result = delivery_service.finalize_campaign(
+        db_session,
+        campaign,
+    )
+
+    assert result == "running"
+    assert campaign.status == "running"

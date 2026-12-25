@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
-
+from sqlalchemy import DateTime, ForeignKey, String, Text, Index
 
 class ConsentRecord(Base):
     __tablename__ = "consent_records"
@@ -59,4 +59,14 @@ class ConsentRecord(Base):
         JSONB,
         default=dict,
         nullable=False,
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_consent_contact_channel_status_revoked",
+            "contact_id",
+            "channel_id",
+            "status",
+            "revoked_at",
+        ),
     )

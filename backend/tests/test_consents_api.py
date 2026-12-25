@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.main import app
+from app.core.jwt import decode_access_token
 from app.core.database import engine, get_db
 from app.models.channel import Channel
 
@@ -74,6 +75,8 @@ def auth_headers(client):
 
 @pytest.fixture
 def consent_resources(client, db_session, auth_headers):
+    user_id = uuid.UUID(decode_access_token(auth_headers['Authorization'].removeprefix('Bearer '))['sub'])
+
     phone = "9" + str(
         uuid.uuid4().int % 1_000_000_000
     ).zfill(9)
@@ -90,6 +93,7 @@ def consent_resources(client, db_session, auth_headers):
     assert contact_response.status_code == 201
 
     channel = Channel(
+        user_id=user_id,
         name=f"Consent WhatsApp {uuid.uuid4().hex[:8]}",
         channel_type="messaging",
         provider_name="msg91",
@@ -240,3 +244,53 @@ def test_consents_without_authentication(client):
     )
 
     assert response.status_code == 401
+
+
+def test_revoke_consent_revokes_all_active_grants(
+    client,
+    auth_headers,
+    consent_resources,
+    db_session,
+):
+    from app.models.consent import ConsentRecord
+
+    create_test_consent(
+        client,
+        auth_headers,
+        consent_resources,
+    )
+
+    contact_id = uuid.UUID(consent_resources["contact_id"])
+    channel_id = uuid.UUID(consent_resources["channel_id"])
+
+    # Simulate legacy duplicate consent data.
+    db_session.add(
+        ConsentRecord(
+            contact_id=contact_id,
+            channel_id=channel_id,
+            status="granted",
+            source="legacy_duplicate_test",
+            metadata_json={},
+        )
+    )
+
+    db_session.flush()
+
+    response = client.post(
+        f"/api/v1/consents/contact/{contact_id}"
+        f"/channel/{channel_id}/revoke",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200, response.text
+
+    db_session.expire_all()
+
+    records = db_session.query(ConsentRecord).filter_by(
+        contact_id=contact_id,
+        channel_id=channel_id,
+    ).all()
+
+    assert len(records) == 2
+    assert all(r.status == "revoked" for r in records)
+    assert all(r.revoked_at is not None for r in records)

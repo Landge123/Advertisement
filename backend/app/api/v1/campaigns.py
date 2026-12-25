@@ -206,6 +206,80 @@ def preview_campaign_recipients(
         campaign,
     )
 
+
+@router.post("/{campaign_id}/dispatch-now")
+def dispatch_campaign_now(
+    campaign_id: UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    campaign = db.scalar(
+        select(Campaign)
+        .where(
+            Campaign.id == campaign_id,
+            Campaign.created_by == current_user.id,
+        )
+        .with_for_update()
+    )
+
+    if campaign is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Campaign not found",
+        )
+
+    if campaign.status != "draft":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only draft campaigns can be sent immediately.",
+        )
+
+    eligibility = get_campaign_recipient_eligibility(db, campaign)
+    if eligibility.get("eligible_count", 0) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Campaign has no eligible recipients. Review recipient eligibility before sending.",
+        )
+
+    now = datetime.now(timezone.utc)
+    campaign.status = "running"
+    campaign.updated_at = now
+
+    try:
+        db.commit()
+        db.refresh(campaign)
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to activate campaign for immediate dispatch.",
+        )
+
+    try:
+        send_campaign.delay(str(campaign.id))
+    except Exception:
+        import logging
+
+        logging.getLogger(__name__).exception(
+            "Immediate campaign dispatch enqueue failed",
+            extra={"campaign_id": str(campaign.id)},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Campaign was activated but could not be queued. "
+                "Automatic reconciliation will retry dispatch."
+            ),
+        )
+
+    return {
+        "message": "Campaign queued for immediate dispatch.",
+        "campaign_id": str(campaign.id),
+        "status": campaign.status,
+        "eligible_count": eligibility["eligible_count"],
+    }
+
+
 @router.post("/{campaign_id}/dispatch")
 def dispatch_campaign(
     campaign_id: UUID,
@@ -257,7 +331,6 @@ def dispatch_campaign(
     try:
         db.commit()
         db.refresh(campaign)
-
     except Exception:
         db.rollback()
 
@@ -270,28 +343,21 @@ def dispatch_campaign(
         task = send_campaign.delay(str(campaign.id))
 
     except Exception:
-        # The queue operation failed. Mark the campaign failed
-        # rather than leaving it permanently running.
-        try:
-            campaign = db.scalar(
-                select(Campaign).where(
-                    Campaign.id == campaign_id,
-                    Campaign.created_by == current_user.id,
-                    Campaign.status == "running",
-                )
-            )
+        # Leave campaign running. The periodic reconciliation task
+        # will attempt to enqueue it again.
+        import logging
 
-            if campaign is not None:
-                campaign.status = "failed"
-                campaign.updated_at = datetime.now(timezone.utc)
-                db.commit()
-
-        except Exception:
-            db.rollback()
+        logging.getLogger(__name__).exception(
+            "Campaign dispatch enqueue failed",
+            extra={"campaign_id": str(campaign.id)},
+        )
 
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to queue campaign delivery.",
+            detail=(
+                "Campaign was activated but could not be queued. "
+                "Automatic reconciliation will retry dispatch."
+            ),
         )
 
     return {

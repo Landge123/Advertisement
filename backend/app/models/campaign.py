@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
-
+from sqlalchemy import DateTime, ForeignKey, String, Text, Index
 
 class Campaign(Base):
     __tablename__ = "campaigns"
@@ -90,4 +90,11 @@ class Campaign(Base):
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_campaigns_status",
+            "status",
+        ),
     )

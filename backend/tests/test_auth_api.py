@@ -206,3 +206,118 @@ def test_current_user_with_malformed_subject(client):
     )
 
     assert response.status_code == 401
+
+
+def test_login_rate_limit_blocks_excess_attempts(
+    client,
+    monkeypatch,
+):
+    from app.api.v1 import auth
+
+    monkeypatch.setattr(
+        auth,
+        "get_login_attempts",
+        lambda email, ip: (5, 120),
+    )
+
+    def should_not_authenticate(*args, **kwargs):
+        pytest.fail("Authentication should not run after rate limit")
+
+    monkeypatch.setattr(
+        auth,
+        "authenticate_user",
+        should_not_authenticate,
+    )
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "blocked@example.com",
+            "password": "WrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == (
+        "Too many failed login attempts. Try again later."
+    )
+    assert response.headers["Retry-After"] == "120"
+
+
+def test_login_failure_records_attempt(
+    client,
+    monkeypatch,
+):
+    from app.api.v1 import auth
+
+    recorded = []
+
+    monkeypatch.setattr(
+        auth,
+        "get_login_attempts",
+        lambda email, ip: (0, 0),
+    )
+
+    monkeypatch.setattr(
+        auth,
+        "authenticate_user",
+        lambda db, email, password: None,
+    )
+
+    monkeypatch.setattr(
+        auth,
+        "record_login_failure",
+        lambda email, ip: recorded.append((email, ip)) or 1,
+    )
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "failure@example.com",
+            "password": "WrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 401
+    assert len(recorded) == 1
+    assert recorded[0][0] == "failure@example.com"
+
+
+def test_successful_login_clears_rate_limit(
+    client,
+    monkeypatch,
+):
+    from app.api.v1 import auth
+
+    cleared = []
+
+    monkeypatch.setattr(
+        auth,
+        "get_login_attempts",
+        lambda email, ip: (2, 300),
+    )
+
+    monkeypatch.setattr(
+        auth,
+        "authenticate_user",
+        lambda db, email, password: "test-access-token",
+    )
+
+    monkeypatch.setattr(
+        auth,
+        "clear_login_failures",
+        lambda email, ip: cleared.append((email, ip)),
+    )
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "success@example.com",
+            "password": "CorrectPassword123!",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["access_token"] == "test-access-token"
+    assert len(cleared) == 1
+    assert cleared[0][0] == "success@example.com"

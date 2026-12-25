@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.models.suppression import Suppression
+from app.models.user import User
 from app.modules.consent.suppression_service import (
     add_to_suppression_list,
     get_suppression_records,
@@ -29,6 +30,7 @@ def add_suppression(
     reason: str,
     source: str,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     try:
         return add_to_suppression_list(
@@ -37,6 +39,7 @@ def add_suppression(
             channel_id,
             reason,
             source,
+            current_user.id,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -49,8 +52,9 @@ def add_suppression(
 def list_suppressions(
     contact_id: UUID | None = Query(default=None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return get_suppression_records(db, contact_id)
+    return get_suppression_records(db, current_user.id, contact_id)
 
 
 @router.delete(
@@ -61,9 +65,15 @@ def remove_suppression(
     contact_id: UUID,
     channel_id: UUID,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     try:
-        remove_from_suppression_list(db, contact_id, channel_id)
+        remove_from_suppression_list(
+            db,
+            contact_id,
+            channel_id,
+            current_user.id,
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -78,6 +88,7 @@ def check_suppression(
     contact_id: UUID,
     channel_id: UUID,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     return {
         "contact_id": contact_id,
@@ -86,5 +97,6 @@ def check_suppression(
             db,
             contact_id,
             channel_id,
+            current_user.id,
         ),
     }

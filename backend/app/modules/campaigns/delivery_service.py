@@ -1,47 +1,52 @@
+﻿
 import asyncio
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timezone, timedelta
 from uuid import UUID
 
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update, exists
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
-from sqlalchemy import update
 
-from app.core.database import SessionLocal
+from app.core.database import SessionLocal, engine
+from app.core.config import settings
+
 from app.models.campaign import Campaign
+from app.models.channel import Channel
 from app.models.contact import Contact
+from app.models.contact_list import ContactList
 from app.models.contact_list_member import ContactListMember
 from app.models.consent import ConsentRecord
 from app.models.suppression import Suppression
 from app.models.delivery import Delivery
-from datetime import datetime, timezone, timedelta
-from app.core.config import settings
-
 
 from app.modules.contacts.service import normalize_phone_number
 from app.modules.campaigns.eligibility import (
     get_campaign_recipient_eligibility,
 )
 
+from app.integrations.messaging.whatsapp.provider_factory import (
+    get_whatsapp_provider,
+)
+
 from app.integrations.messaging.whatsapp.msg91.client import MSG91Client
 from app.integrations.messaging.whatsapp.msg91.exceptions import (
     MSG91ConnectionError,
     MSG91Error,
+    MSG91RateLimitError,
 )
 from app.integrations.messaging.whatsapp.msg91.schemas import (
     SendTemplateRequest,
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 def prepare_campaign_deliveries(
     db: Session,
     campaign: Campaign,
 ) -> int:
-    """
-    Create one pending delivery for each eligible recipient.
-    Duplicate campaign/contact deliveries are ignored.
-    """
-
     eligibility = get_campaign_recipient_eligibility(db, campaign)
     recipients = eligibility["eligible"]
 
@@ -71,6 +76,14 @@ def prepare_campaign_deliveries(
     inserted_ids = db.scalars(statement).all()
     db.commit()
 
+    logger.info(
+        "Prepared campaign deliveries",
+        extra={
+            "campaign_id": str(campaign.id),
+            "created_delivery_count": len(inserted_ids),
+        },
+    )
+
     return len(inserted_ids)
 
 
@@ -79,76 +92,91 @@ def _check_current_eligibility(
     campaign: Campaign,
     contact_id: UUID,
 ) -> tuple[bool, str | None]:
-    """
-    Revalidate the recipient immediately before sending.
-    """
 
-    contact = db.scalar(
-        select(Contact).where(Contact.id == contact_id)
-    )
-
-    if contact is None:
-        return False, None
-
-    membership_exists = db.scalar(
-        select(ContactListMember.id).where(
-            ContactListMember.contact_id == contact_id,
-            ContactListMember.contact_list_id == campaign.contact_list_id,
+    has_membership = exists(
+        select(1).where(
+            ContactListMember.contact_id == Contact.id,
+            ContactListMember.contact_list_id
+            == campaign.contact_list_id,
+            ContactList.id == ContactListMember.contact_list_id,
+            ContactList.id == campaign.contact_list_id,
+            ContactList.user_id == campaign.created_by,
         )
     )
 
-    if membership_exists is None:
+    has_valid_consent = exists(
+        select(1).where(
+            ConsentRecord.contact_id == Contact.id,
+            ConsentRecord.channel_id == campaign.channel_id,
+            Channel.id == ConsentRecord.channel_id,
+            Channel.user_id == campaign.created_by,
+            ConsentRecord.status == "granted",
+            ConsentRecord.revoked_at.is_(None),
+        )
+    )
+
+    is_suppressed = exists(
+        select(1).where(
+            Suppression.contact_id == Contact.id,
+            Suppression.channel_id == campaign.channel_id,
+            Channel.id == Suppression.channel_id,
+            Channel.user_id == campaign.created_by,
+        )
+    )
+
+    query = (
+        select(
+            Contact,
+            has_membership.label("has_membership"),
+            has_valid_consent.label("has_valid_consent"),
+            is_suppressed.label("is_suppressed"),
+        )
+        .where(
+            Contact.id == contact_id,
+            Contact.user_id == campaign.created_by,
+        )
+    )
+
+    row = db.execute(query).one_or_none()
+
+    if row is None:
+        return False, None
+
+    (
+        contact,
+        membership_exists,
+        consent_exists,
+        suppression_exists,
+    ) = row
+
+    if not membership_exists:
         return False, None
 
     if not contact.is_active:
         return False, None
 
     try:
-        phone_number = normalize_phone_number(contact.phone_number)
+        phone_number = normalize_phone_number(
+            contact.phone_number
+        )
     except ValueError:
         return False, None
 
     if phone_number is None:
         return False, None
 
-    consent_exists = db.scalar(
-        select(ConsentRecord.id).where(
-            ConsentRecord.contact_id == contact_id,
-            ConsentRecord.channel_id == campaign.channel_id,
-            ConsentRecord.status == "granted",
-            ConsentRecord.revoked_at.is_(None),
-        )
-    )
-
-    if consent_exists is None:
+    if not consent_exists:
         return False, None
 
-    suppression_exists = db.scalar(
-        select(Suppression.id).where(
-            Suppression.contact_id == contact_id,
-            Suppression.channel_id == campaign.channel_id,
-        )
-    )
-
-    if suppression_exists is not None:
+    if suppression_exists:
         return False, None
 
     return True, phone_number
-
-
 
 def _build_template_request(
     campaign: Campaign,
     phone_number: str,
 ) -> SendTemplateRequest:
-    """
-    Build an MSG91 template request.
-
-    The phone normalizer returns international numbers with a
-    leading '+'. MSG91 schema requires digits only.
-    """
-
-    msg91_phone_number = phone_number.lstrip("+")
 
     return SendTemplateRequest.model_validate(
         {
@@ -163,7 +191,7 @@ def _build_template_request(
                     },
                     "to_and_components": [
                         {
-                            "to": [msg91_phone_number],
+                            "to": [phone_number.lstrip("+")],
                             "components": campaign.template_components or {},
                         }
                     ],
@@ -171,7 +199,6 @@ def _build_template_request(
             },
         }
     )
-
 
 
 def _claim_delivery(delivery_id):
@@ -183,15 +210,21 @@ def _claim_delivery(delivery_id):
             .where(
                 Delivery.id == delivery_id,
                 Delivery.status == "pending",
+                (
+                    Delivery.next_attempt_at.is_(None)
+                    | (Delivery.next_attempt_at <= now)
+                ),
             )
             .values(
                 status="processing",
                 attempt_count=Delivery.attempt_count + 1,
                 updated_at=now,
+                next_attempt_at=None,
             )
             .returning(
                 Delivery.campaign_id,
                 Delivery.contact_id,
+                Delivery.attempt_count,
             )
         )
 
@@ -201,7 +234,12 @@ def _claim_delivery(delivery_id):
         if claimed is None:
             return None
 
-        return claimed.campaign_id, claimed.contact_id
+        return (
+            claimed.campaign_id,
+            claimed.contact_id,
+            claimed.attempt_count,
+        )
+
 
 def _set_delivery_result(
     delivery_id,
@@ -216,16 +254,20 @@ def _set_delivery_result(
         "provider_response": response or {},
         "error_message": error_message,
         "updated_at": now,
+        "next_attempt_at": None,
     }
 
     if status == "sent":
         values["sent_at"] = now
 
         if isinstance(response, dict):
-            values["provider_message_id"] = (
+            message_id = (
                 response.get("request_id")
                 or response.get("message_id")
             )
+
+            if message_id is not None:
+                values["provider_message_id"] = str(message_id)
 
     with SessionLocal() as db:
         result = db.execute(
@@ -243,26 +285,71 @@ def _set_delivery_result(
         return updated
 
 
+def _schedule_delivery_retry(
+    delivery_id: UUID,
+    attempt_count: int,
+    error_message: str,
+) -> bool:
+
+    if attempt_count >= settings.DELIVERY_MAX_ATTEMPTS:
+        return _set_delivery_result(
+            delivery_id,
+            "failed",
+            error_message=(
+                f"Retry limit reached. {error_message}"
+            ),
+        )
+
+    delay_seconds = min(
+        settings.DELIVERY_RETRY_BASE_SECONDS
+        * (2 ** (attempt_count - 1)),
+        settings.DELIVERY_RETRY_MAX_SECONDS,
+    )
+
+    retry_at = datetime.now(timezone.utc) + timedelta(
+        seconds=delay_seconds
+    )
+
+    with SessionLocal() as db:
+        result = db.execute(
+            update(Delivery)
+            .where(
+                Delivery.id == delivery_id,
+                Delivery.status == "processing",
+            )
+            .values(
+                status="pending",
+                next_attempt_at=retry_at,
+                error_message=error_message,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+
+        updated = result.rowcount > 0
+        db.commit()
+
+    if updated:
+        logger.warning(
+            "Delivery scheduled for retry",
+            extra={
+                "delivery_id": str(delivery_id),
+                "attempt": attempt_count,
+                "retry_delay_seconds": delay_seconds,
+            },
+        )
+
+    return updated
+
+
 def process_delivery(delivery_id: UUID) -> str:
-    """
-    Process one delivery safely.
-
-    Status flow:
-        pending -> processing -> sent / failed / skipped / unknown
-
-    Provider outcomes that cannot be confirmed are marked unknown.
-    Unknown deliveries are never automatically resent.
-    """
 
     claimed = _claim_delivery(delivery_id)
 
     if claimed is None:
         return "not_claimed"
 
-    campaign_id, contact_id = claimed
+    campaign_id, contact_id, attempt_count = claimed
 
-    # Step 1: Load campaign, recheck eligibility and build request.
-    # Errors here happen before contacting the provider.
     try:
         with SessionLocal() as db:
             campaign = db.get(Campaign, campaign_id)
@@ -272,7 +359,8 @@ def process_delivery(delivery_id: UUID) -> str:
                 is_eligible = False
                 phone_number = None
                 request = None
-
+                provider_client = None
+                
             else:
                 campaign_is_running = True
 
@@ -282,25 +370,36 @@ def process_delivery(delivery_id: UUID) -> str:
                     contact_id,
                 )
 
-                if is_eligible and phone_number is not None:
-                    request = _build_template_request(
-                        campaign,
-                        phone_number,
-                    )
-                else:
-                    request = None
+                request = (
+                    _build_template_request(campaign, phone_number)
+                    if is_eligible and phone_number is not None
+                    else None
+                )
 
-    except Exception as exc:
+                provider_client=(
+                    get_whatsapp_provider(
+                        db,
+                        campaign,
+                        msg91_client_factory=MSG91Client,
+                    )
+                    if request is not None
+                    else None
+                )
+
+                
+    except Exception:
+        logger.exception(
+            "Delivery preparation failed",
+            extra={"delivery_id": str(delivery_id)},
+        )
+
         _set_delivery_result(
             delivery_id,
             "failed",
-            error_message=(
-                f"Unable to prepare delivery request: {str(exc)}"
-            ),
+            error_message="Unable to prepare delivery request.",
         )
         return "failed"
 
-    # Step 2: Handle campaign and recipient eligibility.
     if not campaign_is_running:
         _set_delivery_result(
             delivery_id,
@@ -317,13 +416,26 @@ def process_delivery(delivery_id: UUID) -> str:
         )
         return "skipped"
 
-    # Step 3: Send the message.
     try:
         result = asyncio.run(
-            MSG91Client().send_template(request)
+        provider_client.send_template(request)
         )
 
+    except MSG91RateLimitError as exc:
+        retry_scheduled = _schedule_delivery_retry(
+            delivery_id,
+            attempt_count,
+            str(exc),
+        )
+
+        return "retry_scheduled" if retry_scheduled else "unknown"
+
     except MSG91ConnectionError:
+        logger.exception(
+            "Provider connection outcome uncertain",
+            extra={"delivery_id": str(delivery_id)},
+        )
+
         _set_delivery_result(
             delivery_id,
             "unknown",
@@ -335,6 +447,15 @@ def process_delivery(delivery_id: UUID) -> str:
         return "unknown"
 
     except MSG91Error as exc:
+        logger.warning(
+            "Provider rejected delivery",
+            extra={
+                "delivery_id": str(delivery_id),
+                "attempt": attempt_count,
+                "error_type": type(exc).__name__,
+            },
+        )
+
         _set_delivery_result(
             delivery_id,
             "failed",
@@ -342,37 +463,63 @@ def process_delivery(delivery_id: UUID) -> str:
         )
         return "failed"
 
-    except Exception as exc:
+    except Exception:
+        logger.exception(
+            "Unexpected provider communication error",
+            extra={"delivery_id": str(delivery_id)},
+        )
+
         _set_delivery_result(
             delivery_id,
             "unknown",
             error_message=(
-                "Unexpected error during provider communication. "
-                "Provider outcome is uncertain. "
-                f"Details: {str(exc)}"
+                "Unexpected provider communication error. "
+                "Provider outcome is uncertain."
             ),
         )
         return "unknown"
 
-    # Step 4: Persist successful provider response.
-    # Message ID is extracted inside _set_delivery_result().
+    if not isinstance(result, dict) or result.get("status") != "success":
+        _set_delivery_result(
+            delivery_id,
+            "unknown",
+            response=result if isinstance(result, dict) else {},
+            error_message=(
+                "Provider response did not confirm message acceptance."
+            ),
+        )
+        return "unknown"
+
     updated = _set_delivery_result(
         delivery_id,
         "sent",
         response=result,
     )
 
-    # Recovery may have marked this delivery unknown while the
-    # provider request was in progress. Never overwrite that state.
     if not updated:
         return "unknown"
 
+    logger.info(
+        "Delivery accepted by provider",
+        extra={
+            "campaign_id": str(campaign_id),
+            "delivery_id": str(delivery_id),
+            "attempt": attempt_count,
+            "provider_message_id": (
+                result.get("request_id")
+                or result.get("message_id")
+            ),
+        },
+    )
+
     return "sent"
+
 
 def finalize_campaign(
     db: Session,
     campaign: Campaign,
 ) -> str:
+
     counts = db.execute(
         select(
             Delivery.status,
@@ -394,7 +541,8 @@ def finalize_campaign(
         return "running"
 
     if (
-        status_counts.get("failed", 0)
+        not status_counts.get("sent", 0)
+        or status_counts.get("failed", 0)
         or status_counts.get("unknown", 0)
     ):
         campaign.status = "failed"
@@ -404,77 +552,125 @@ def finalize_campaign(
     campaign.updated_at = datetime.now(timezone.utc)
     db.commit()
 
+    logger.info(
+        "Campaign finalized",
+        extra={
+            "campaign_id": str(campaign.id),
+            "status": campaign.status,
+            "delivery_counts": status_counts,
+        },
+    )
+
     return campaign.status
 
 
+def _acquire_campaign_lock(campaign_id: UUID):
+    """
+    Acquire a PostgreSQL session-level advisory lock.
+
+    The connection must remain open until the campaign execution finishes.
+    """
+
+    connection = engine.connect()
+
+    acquired = connection.exec_driver_sql(
+        "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+        (str(campaign_id),),
+    ).scalar()
+
+    if not acquired:
+        connection.close()
+        return None
+
+    return connection
+
+
 def run_campaign_delivery(campaign_id: UUID) -> dict:
-    """
-    Prepare and process all pending deliveries for a running campaign.
-    """
 
-    with SessionLocal() as db:
-        campaign = db.get(Campaign, campaign_id)
+    lock_connection = _acquire_campaign_lock(campaign_id)
 
-        if campaign is None:
-            return {
-                "status": "not_found",
-                "campaign_id": str(campaign_id),
-            }
-
-        if campaign.status != "running":
-            return {
-                "status": "not_running",
-                "campaign_id": str(campaign_id),
-            }
-
-        prepare_campaign_deliveries(db, campaign)
-
-        delivery_ids = list(
-            db.scalars(
-                select(Delivery.id).where(
-                    Delivery.campaign_id == campaign_id,
-                    Delivery.status == "pending",
-                )
-            ).all()
+    if lock_connection is None:
+        logger.info(
+            "Campaign task skipped because another worker holds its lock",
+            extra={"campaign_id": str(campaign_id)},
         )
 
-    results = {
-        "sent": 0,
-        "failed": 0,
-        "skipped": 0,
-        "unknown": 0,
-        "not_claimed": 0,
-    }
+        return {
+            "campaign_id": str(campaign_id),
+            "status": "already_processing",
+        }
 
-    for delivery_id in delivery_ids:
-        result = process_delivery(delivery_id)
-        results[result] = results.get(result, 0) + 1
+    try:
+        with SessionLocal() as db:
+            campaign = db.get(Campaign, campaign_id)
 
-    with SessionLocal() as db:
-        campaign = db.get(Campaign, campaign_id)
+            if campaign is None:
+                return {
+                    "status": "not_found",
+                    "campaign_id": str(campaign_id),
+                }
 
-        if campaign is not None and campaign.status == "running":
-            final_status = finalize_campaign(db, campaign)
-        else:
-            final_status = "not_running"
+            if campaign.status != "running":
+                return {
+                    "status": "not_running",
+                    "campaign_id": str(campaign_id),
+                }
 
-    return {
-        "campaign_id": str(campaign_id),
-        "status": final_status,
-        "results": results,
-    }
+            prepare_campaign_deliveries(db, campaign)
+
+            now = datetime.now(timezone.utc)
+
+            delivery_ids = list(
+                db.scalars(
+                    select(Delivery.id).where(
+                        Delivery.campaign_id == campaign_id,
+                        Delivery.status == "pending",
+                        (
+                            Delivery.next_attempt_at.is_(None)
+                            | (Delivery.next_attempt_at <= now)
+                        ),
+                    )
+                ).all()
+            )
+
+        results = {
+            "sent": 0,
+            "failed": 0,
+            "skipped": 0,
+            "unknown": 0,
+            "not_claimed": 0,
+            "retry_scheduled": 0,
+        }
+
+        for delivery_id in delivery_ids:
+            result = process_delivery(delivery_id)
+            results[result] = results.get(result, 0) + 1
+
+        with SessionLocal() as db:
+            campaign = db.get(Campaign, campaign_id)
+
+            if campaign is not None and campaign.status == "running":
+                final_status = finalize_campaign(db, campaign)
+            else:
+                final_status = "not_running"
+
+        return {
+            "campaign_id": str(campaign_id),
+            "status": final_status,
+            "results": results,
+        }
+
+    finally:
+        try:
+            lock_connection.exec_driver_sql(
+                "SELECT pg_advisory_unlock(hashtextextended(%s, 0))",
+                (str(campaign_id),),
+            )
+        finally:
+            lock_connection.close()
 
 
 def recover_stale_deliveries() -> dict:
-    """
-    Find deliveries stuck in processing beyond the configured timeout.
-
-    Stale deliveries are marked unknown, never pending, because the
-    provider may already have accepted the original message.
-
-    A row lock prevents two recovery workers from processing the
-    same delivery simultaneously.
-    """
 
     timeout_minutes = settings.DELIVERY_PROCESSING_TIMEOUT_MINUTES
 
@@ -502,9 +698,8 @@ def recover_stale_deliveries() -> dict:
         for delivery in stale_deliveries:
             delivery.status = "unknown"
             delivery.error_message = (
-                "Delivery remained in processing beyond the configured "
-                "timeout. Provider outcome is uncertain. Manual "
-                "reconciliation is required; automatic resend is disabled."
+                "Delivery exceeded processing timeout. "
+                "Provider outcome is uncertain. Manual reconciliation required."
             )
             delivery.updated_at = now
 
@@ -522,8 +717,15 @@ def recover_stale_deliveries() -> dict:
                 finalize_campaign(db, campaign)
                 finalized_campaigns += 1
 
-        # Persist recovery even when there were no affected campaigns.
         db.commit()
+
+    logger.warning(
+        "Stale delivery recovery completed",
+        extra={
+            "recovered_count": recovered_count,
+            "finalized_campaign_count": finalized_campaigns,
+        },
+    )
 
     return {
         "status": "completed",
@@ -531,3 +733,54 @@ def recover_stale_deliveries() -> dict:
         "finalized_campaign_count": finalized_campaigns,
         "timeout_minutes": timeout_minutes,
     }
+
+
+def reconcile_running_campaigns() -> dict:
+    """
+    Requeue running campaigns periodically.
+
+    Advisory locks make this safe when an earlier task is still active.
+    This also recovers campaigns whose original Redis enqueue failed.
+    """
+
+    with SessionLocal() as db:
+        campaign_ids = list(
+            db.scalars(
+                select(Campaign.id).where(
+                    Campaign.status == "running"
+                )
+            ).all()
+        )
+
+    queued_count = 0
+    failed_count = 0
+
+    from app.workers.tasks import send_campaign
+
+    for campaign_id in campaign_ids:
+        try:
+            send_campaign.delay(str(campaign_id))
+            queued_count += 1
+        except Exception:
+            failed_count += 1
+
+            logger.exception(
+                "Campaign reconciliation enqueue failed",
+                extra={"campaign_id": str(campaign_id)},
+            )
+
+    logger.info(
+        "Campaign reconciliation completed",
+        extra={
+            "campaign_count": len(campaign_ids),
+            "queued_count": queued_count,
+            "failed_count": failed_count,
+        },
+    )
+
+    return {
+        "campaign_count": len(campaign_ids),
+        "queued_count": queued_count,
+        "failed_count": failed_count,
+    }
+

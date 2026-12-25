@@ -1,0 +1,18 @@
+# Local configuration
+.env
+.env.*
+!.env.example
+/.vscode/settings.json
+
+# Local exports and snapshots
+/backups/
+/edureach_*.csv
+*.log
+
+# Python tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

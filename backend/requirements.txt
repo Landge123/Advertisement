@@ -1,11 +1,14 @@
+
 fastapi
 uvicorn[standard]
 pydantic-settings
+email-validator
 sqlalchemy
 psycopg[binary]
 alembic
 redis
 celery
+cryptography
 httpx
 python-multipart
 pandas
@@ -18,3 +21,7 @@ pwdlib[argon2]
 pytest
 pytest-asyncio
 respx
+
+
+#admin@edureach.com
+

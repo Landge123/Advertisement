@@ -1,4 +1,4 @@
-from sqlalchemy import select
+﻿from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.campaign import Campaign
@@ -16,25 +16,31 @@ def create_campaign(
     campaign_data: CampaignCreate,
     user_id,
 ) -> Campaign:
-    contact_list = db.get(
-        ContactList,
-        campaign_data.contact_list_id,
+    contact_list = db.scalar(
+        select(ContactList).where(
+            ContactList.id == campaign_data.contact_list_id,
+            ContactList.user_id == user_id,
+        )
     )
 
     if not contact_list:
         raise ValueError("Contact list not found")
 
-    channel = db.get(
-        Channel,
-        campaign_data.channel_id,
+    channel = db.scalar(
+        select(Channel).where(
+            Channel.id == campaign_data.channel_id,
+            Channel.user_id == user_id,
+        )
     )
 
     if not channel or not channel.is_active:
         raise ValueError("Channel not found or inactive")
 
-    provider_account = db.get(
-        ProviderAccount,
-        campaign_data.provider_account_id,
+    provider_account = db.scalar(
+        select(ProviderAccount).where(
+            ProviderAccount.id == campaign_data.provider_account_id,
+            ProviderAccount.user_id == user_id,
+        )
     )
 
     if not provider_account or not provider_account.is_active:
@@ -156,3 +162,6 @@ def schedule_campaign(
     db.refresh(campaign)
 
     return campaign
+
+
+

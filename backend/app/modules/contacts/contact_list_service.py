@@ -1,5 +1,4 @@
-
-from sqlalchemy import select
+﻿from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,6 +14,7 @@ from app.schemas.contact_list import (
 def create_contact_list(
     db: Session,
     list_data: ContactListCreate,
+    user_id,
 ) -> ContactList:
     name = list_data.name.strip()
 
@@ -22,6 +22,7 @@ def create_contact_list(
         raise ValueError("Contact list name cannot be empty")
 
     contact_list = ContactList(
+        user_id=user_id,
         name=name,
         description=list_data.description,
     )
@@ -33,18 +34,33 @@ def create_contact_list(
         return contact_list
     except IntegrityError:
         db.rollback()
-        raise ValueError("A contact list with this name already exists")
+        raise ValueError(
+            "A contact list with this name already exists in your workspace"
+        )
 
 
 def get_contact_list(
     db: Session,
     contact_list_id,
+    user_id,
 ) -> ContactList | None:
-    return db.get(ContactList, contact_list_id)
+    return db.scalar(
+        select(ContactList).where(
+            ContactList.id == contact_list_id,
+            ContactList.user_id == user_id,
+        )
+    )
 
 
-def get_contact_lists(db: Session) -> list[ContactList]:
-    query = select(ContactList).order_by(ContactList.created_at.desc())
+def get_contact_lists(
+    db: Session,
+    user_id,
+) -> list[ContactList]:
+    query = (
+        select(ContactList)
+        .where(ContactList.user_id == user_id)
+        .order_by(ContactList.created_at.desc())
+    )
     return list(db.scalars(query).all())
 
 
@@ -69,7 +85,9 @@ def update_contact_list(
         return contact_list
     except IntegrityError:
         db.rollback()
-        raise ValueError("A contact list with this name already exists")
+        raise ValueError(
+            "A contact list with this name already exists in your workspace"
+        )
 
 
 def delete_contact_list(
@@ -84,13 +102,22 @@ def add_contact_to_list(
     db: Session,
     contact_list_id,
     contact_id,
+    user_id,
 ) -> ContactListMember:
-    contact_list = db.get(ContactList, contact_list_id)
+    contact_list = get_contact_list(db, contact_list_id, user_id)
+
     if not contact_list:
         raise ValueError("Contact list not found")
 
-    contact = db.get(Contact, contact_id)
-    if not contact or not contact.is_active:
+    contact = db.scalar(
+        select(Contact).where(
+            Contact.id == contact_id,
+            Contact.user_id == user_id,
+            Contact.is_active.is_(True),
+        )
+    )
+
+    if not contact:
         raise ValueError("Active contact not found")
 
     existing = db.scalar(
@@ -109,17 +136,37 @@ def add_contact_to_list(
     )
 
     db.add(membership)
-    db.commit()
-    db.refresh(membership)
 
-    return membership
+    try:
+        db.commit()
+        db.refresh(membership)
+        return membership
+    except IntegrityError:
+        db.rollback()
+        raise ValueError("Unable to add contact to this list")
 
 
 def remove_contact_from_list(
     db: Session,
     contact_list_id,
     contact_id,
+    user_id,
 ) -> None:
+    contact_list = get_contact_list(db, contact_list_id, user_id)
+
+    if not contact_list:
+        raise ValueError("Contact list not found")
+
+    contact = db.scalar(
+        select(Contact).where(
+            Contact.id == contact_id,
+            Contact.user_id == user_id,
+        )
+    )
+
+    if not contact:
+        raise ValueError("Contact not found")
+
     membership = db.scalar(
         select(ContactListMember).where(
             ContactListMember.contact_list_id == contact_list_id,
@@ -137,8 +184,9 @@ def remove_contact_from_list(
 def get_contacts_in_list(
     db: Session,
     contact_list_id,
+    user_id,
 ) -> list[Contact]:
-    contact_list = db.get(ContactList, contact_list_id)
+    contact_list = get_contact_list(db, contact_list_id, user_id)
 
     if not contact_list:
         raise ValueError("Contact list not found")
@@ -151,6 +199,7 @@ def get_contacts_in_list(
         )
         .where(
             ContactListMember.contact_list_id == contact_list_id,
+            Contact.user_id == user_id,
             Contact.is_active.is_(True),
         )
         .order_by(Contact.full_name.asc())

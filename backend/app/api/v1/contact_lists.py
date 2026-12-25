@@ -1,5 +1,4 @@
-
-from uuid import UUID
+﻿from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -28,7 +27,6 @@ from app.schemas.contact_list import (
 router = APIRouter(
     prefix="/contact-lists",
     tags=["Contact Lists"],
-    dependencies=[Depends(get_current_user)],
 )
 
 
@@ -40,9 +38,10 @@ router = APIRouter(
 def create_new_contact_list(
     list_data: ContactListCreate,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
     try:
-        return create_contact_list(db, list_data)
+        return create_contact_list(db, list_data, current_user.id)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -53,16 +52,18 @@ def create_new_contact_list(
 @router.get("/", response_model=list[ContactListResponse])
 def list_all_contact_lists(
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    return get_contact_lists(db)
+    return get_contact_lists(db, current_user.id)
 
 
 @router.get("/{contact_list_id}", response_model=ContactListResponse)
 def read_contact_list(
     contact_list_id: UUID,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    contact_list = get_contact_list(db, contact_list_id)
+    contact_list = get_contact_list(db, contact_list_id, current_user.id)
 
     if not contact_list:
         raise HTTPException(
@@ -81,8 +82,9 @@ def edit_contact_list(
     contact_list_id: UUID,
     update_data: ContactListUpdate,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    contact_list = get_contact_list(db, contact_list_id)
+    contact_list = get_contact_list(db, contact_list_id, current_user.id)
 
     if not contact_list:
         raise HTTPException(
@@ -106,8 +108,9 @@ def edit_contact_list(
 def remove_contact_list(
     contact_list_id: UUID,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
-    contact_list = get_contact_list(db, contact_list_id)
+    contact_list = get_contact_list(db, contact_list_id, current_user.id)
 
     if not contact_list:
         raise HTTPException(
@@ -127,12 +130,14 @@ def add_contact(
     contact_list_id: UUID,
     member_data: ContactListMemberAdd,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
     try:
         membership = add_contact_to_list(
             db,
             contact_list_id,
             member_data.contact_id,
+            current_user.id,
         )
         return {
             "message": "Contact added to list successfully",
@@ -152,9 +157,14 @@ def add_contact(
 def list_contacts_in_contact_list(
     contact_list_id: UUID,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
     try:
-        return get_contacts_in_list(db, contact_list_id)
+        return get_contacts_in_list(
+            db,
+            contact_list_id,
+            current_user.id,
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -170,12 +180,14 @@ def remove_contact(
     contact_list_id: UUID,
     contact_id: UUID,
     db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
 ):
     try:
         remove_contact_from_list(
             db,
             contact_list_id,
             contact_id,
+            current_user.id,
         )
         return None
     except ValueError as exc:

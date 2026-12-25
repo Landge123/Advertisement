@@ -214,3 +214,190 @@ def test_contacts_without_authentication(client):
     response = client.get("/api/v1/contacts/")
 
     assert response.status_code == 401
+
+def test_list_contacts_includes_inactive_contacts(client, auth_headers, unique_phone):
+    created = client.post(
+        "/api/v1/contacts/",
+        headers=auth_headers,
+        json={"full_name": "Inactive Listing Test", "phone_number": unique_phone},
+    )
+    assert created.status_code == 201, created.text
+
+    contact_id = created.json()["id"]
+
+    updated = client.patch(
+        f"/api/v1/contacts/{contact_id}",
+        headers=auth_headers,
+        json={"is_active": False},
+    )
+    assert updated.status_code == 200, updated.text
+
+    response = client.get("/api/v1/contacts/", headers=auth_headers)
+    assert response.status_code == 200, response.text
+
+    matching = [item for item in response.json() if item["id"] == contact_id]
+    assert len(matching) == 1
+    assert matching[0]["is_active"] is False
+
+
+
+def test_contact_cannot_be_accessed_or_modified_by_another_user(
+    client,
+    auth_headers,
+    unique_phone,
+):
+    # User A creates a contact.
+    created = client.post(
+        "/api/v1/contacts/",
+        headers=auth_headers,
+        json={
+            "full_name": "Workspace Owner Contact",
+            "phone_number": unique_phone,
+        },
+    )
+    assert created.status_code == 201, created.text
+    contact_id = created.json()["id"]
+
+    # Register and authenticate User B.
+    email = f"other_{uuid.uuid4().hex[:10]}@example.com"
+    password = "TestPassword123!"
+
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": email,
+            "full_name": "Other Workspace User",
+            "password": password,
+        },
+    )
+    assert registered.status_code == 201, registered.text
+
+    logged_in = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert logged_in.status_code == 200, logged_in.text
+
+    other_headers = {
+        "Authorization": f"Bearer {logged_in.json()['access_token']}"
+    }
+
+    # User B must not read User A's contact.
+    read_response = client.get(
+        f"/api/v1/contacts/{contact_id}",
+        headers=other_headers,
+    )
+    assert read_response.status_code == 404
+
+    # User B must not modify User A's contact.
+    update_response = client.patch(
+        f"/api/v1/contacts/{contact_id}",
+        headers=other_headers,
+        json={"full_name": "Unauthorized Modification"},
+    )
+    assert update_response.status_code == 404
+
+    # User B must not delete User A's contact.
+    delete_response = client.delete(
+        f"/api/v1/contacts/{contact_id}",
+        headers=other_headers,
+    )
+    assert delete_response.status_code == 404
+
+    # User A's original record must remain unchanged.
+    owner_read = client.get(
+        f"/api/v1/contacts/{contact_id}",
+        headers=auth_headers,
+    )
+    assert owner_read.status_code == 200
+    assert owner_read.json()["full_name"] == "Workspace Owner Contact"
+
+
+def test_inactive_contact_can_be_reactivated(client, auth_headers, unique_phone):
+    created = client.post(
+        "/api/v1/contacts/",
+        headers=auth_headers,
+        json={
+            "full_name": "Contact Reactivation Test",
+            "phone_number": unique_phone,
+        },
+    )
+    assert created.status_code == 201, created.text
+    contact_id = created.json()["id"]
+
+    deactivated = client.patch(
+        f"/api/v1/contacts/{contact_id}",
+        headers=auth_headers,
+        json={"is_active": False},
+    )
+    assert deactivated.status_code == 200, deactivated.text
+    assert deactivated.json()["is_active"] is False
+
+    reactivated = client.patch(
+        f"/api/v1/contacts/{contact_id}",
+        headers=auth_headers,
+        json={"is_active": True},
+    )
+    assert reactivated.status_code == 200, reactivated.text
+    assert reactivated.json()["is_active"] is True
+
+
+def test_new_contact_gets_attested_whatsapp_consent(
+    client,
+    auth_headers,
+    unique_phone,
+):
+    channel_response = client.post(
+        "/api/v1/channels/",
+        headers=auth_headers,
+        json={
+            "name": f"Consent WhatsApp {uuid.uuid4().hex[:8]}",
+            "channel_type": "messaging",
+            "provider_name": "msg91",
+            "capabilities": {},
+            "is_active": True,
+        },
+    )
+    assert channel_response.status_code == 201, channel_response.text
+    channel_id = channel_response.json()["id"]
+
+    provider_response = client.post(
+        "/api/v1/provider-accounts/",
+        headers=auth_headers,
+        json={
+            "channel_id": channel_id,
+            "provider_key": "mock",
+            "display_name": "Consent Test Mock",
+            "config": {},
+            "is_active": True,
+        },
+    )
+    assert provider_response.status_code == 201, provider_response.text
+
+    contact_response = client.post(
+        "/api/v1/contacts/",
+        headers=auth_headers,
+        json={
+            "full_name": "Attested WhatsApp Contact",
+            "phone_number": unique_phone,
+        },
+    )
+    assert contact_response.status_code == 201, contact_response.text
+
+    consent_response = client.get(
+        f"/api/v1/consents/contact/{contact_response.json()['id']}",
+        headers=auth_headers,
+    )
+    assert consent_response.status_code == 200, consent_response.text
+
+    records = [
+        item for item in consent_response.json()
+        if item["channel_id"] == channel_id
+    ]
+    assert len(records) == 1
+    assert records[0]["status"] == "granted"
+    assert records[0]["source"] == "user_attested_contact_entry"
+    assert records[0]["evidence_reference"] is None
+    assert records[0]["metadata_json"]["attestation_type"] == (
+        "workspace_user_confirmation"
+    )

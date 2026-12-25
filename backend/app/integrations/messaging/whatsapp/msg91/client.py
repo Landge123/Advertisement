@@ -1,32 +1,27 @@
+
 import httpx
 
-from app.integrations.messaging.whatsapp.msg91.config import (
-    get_msg91_config,
-)
+from app.integrations.messaging.whatsapp.msg91.config import get_msg91_config
 from app.integrations.messaging.whatsapp.msg91.exceptions import (
     MSG91APIError,
     MSG91ConnectionError,
+    MSG91RateLimitError,
 )
-from app.integrations.messaging.whatsapp.msg91.schemas import (
-    SendTemplateRequest,
-)
+from app.integrations.messaging.whatsapp.msg91.schemas import SendTemplateRequest
 
 
 MSG91_TEMPLATE_URL = (
     "https://control.msg91.com/api/v5/whatsapp/"
-    "whatsapp-outbound-message/bulk"
+    "whatsapp-outbound-message/bulk/"
 )
 
 
 class MSG91Client:
-    def __init__(self, timeout: float = 20.0):
-        self.config = get_msg91_config()
+    def __init__(self, timeout: float = 20.0, config=None):
+        self.config = config or get_msg91_config()
         self.timeout = timeout
 
-    async def send_template(
-        self,
-        request: SendTemplateRequest,
-    ) -> dict:
+    async def send_template(self, request: SendTemplateRequest) -> dict:
         headers = {
             "authkey": self.config.authkey,
             "accept": "application/json",
@@ -37,9 +32,7 @@ class MSG91Client:
         payload["integrated_number"] = self.config.integrated_number
 
         try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout
-            ) as client:
+            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
                 response = await client.post(
                     MSG91_TEMPLATE_URL,
                     headers=headers,
@@ -50,10 +43,15 @@ class MSG91Client:
 
         except httpx.TimeoutException as exc:
             raise MSG91ConnectionError(
-                "MSG91 request timed out."
+                "MSG91 request timed out. Delivery outcome is uncertain."
             ) from exc
 
         except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429:
+                raise MSG91RateLimitError(
+                    "MSG91 rate limit rejected the request."
+                ) from exc
+
             raise MSG91APIError(
                 f"MSG91 returned HTTP {exc.response.status_code}."
             ) from exc
@@ -67,7 +65,7 @@ class MSG91Client:
             result = response.json()
         except ValueError as exc:
             raise MSG91APIError(
-                "MSG91 returned an invalid JSON response."
+                "MSG91 returned invalid JSON."
             ) from exc
 
         if not isinstance(result, dict):
@@ -75,9 +73,14 @@ class MSG91Client:
                 "MSG91 returned an unexpected response format."
             )
 
-        if result.get("hasError") is True or result.get("status") != "success":
+        if result.get("hasError") is True:
             raise MSG91APIError(
                 "MSG91 rejected the template request."
+            )
+
+        if result.get("status") != "success":
+            raise MSG91APIError(
+                "MSG91 did not confirm successful acceptance."
             )
 
         return result

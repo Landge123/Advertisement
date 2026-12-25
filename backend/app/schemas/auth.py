@@ -1,6 +1,7 @@
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from uuid import UUID
 
+
 class UserRegister(BaseModel):
     email: EmailStr
     full_name: str = Field(min_length=2, max_length=150)
@@ -22,5 +23,6 @@ class UserResponse(BaseModel):
     email: EmailStr
     full_name: str
     is_active: bool
+    role: str
 
     model_config = ConfigDict(from_attributes=True)

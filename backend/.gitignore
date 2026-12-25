@@ -1,0 +1,21 @@
+# Local configuration and uploaded files
+.env
+.env.*
+!.env.example
+/storage/
+
+# Python tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs and local source snapshots
+*.log
+*.py.*backup*
+
+/phase2_remaining.txt

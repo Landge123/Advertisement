@@ -1,4 +1,5 @@
 import uuid
+
 from datetime import datetime, timezone
 
 from sqlalchemy import (
@@ -9,7 +10,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
+
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -49,6 +52,11 @@ class Delivery(Base):
         default=0,
         server_default="0",
         nullable=False,
+    )
+ 
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
 
     provider_message_id: Mapped[str | None] = mapped_column(
@@ -95,5 +103,16 @@ class Delivery(Base):
             "ix_deliveries_campaign_status",
             "campaign_id",
             "status",
+        ),
+        Index(
+            "ix_deliveries_processing_updated_at",
+            "updated_at",
+            postgresql_where=text("status = 'processing'"),
+        ),
+        Index(
+            "ix_deliveries_pending_campaign_next_attempt",
+            "campaign_id",
+            "next_attempt_at",
+            postgresql_where=text("status = 'pending'"),
         ),
     )

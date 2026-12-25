@@ -21,11 +21,15 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
 
-    # Periodic background tasks
     beat_schedule={
+        # Preserve the existing schedule key for compatibility.
         "recover-stale-deliveries-every-5-minutes": {
             "task": "app.workers.tasks.recover_stale_deliveries",
             "schedule": settings.DELIVERY_RECOVERY_INTERVAL_SECONDS,
+        },
+        "reconcile-running-campaigns": {
+            "task": "app.workers.tasks.reconcile_running_campaigns",
+            "schedule": settings.CAMPAIGN_RECONCILIATION_INTERVAL_SECONDS,
         },
     },
 )

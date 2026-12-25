@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_current_user
 from app.core.database import get_db
+from app.models.user import User
 from app.schemas.consent import ConsentCreate, ConsentResponse
 from app.modules.consent.service import (
     create_consent,
@@ -29,9 +30,10 @@ router = APIRouter(
 def create_consent_endpoint(
     consent_data: ConsentCreate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     try:
-        return create_consent(db, consent_data)
+        return create_consent(db, consent_data, current_user.id)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -46,8 +48,9 @@ def create_consent_endpoint(
 def list_contact_consents(
     contact_id: UUID,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return get_contact_consents(db, contact_id)
+    return get_contact_consents(db, contact_id, current_user.id)
 
 
 @router.post(
@@ -58,9 +61,15 @@ def revoke_contact_consent(
     contact_id: UUID,
     channel_id: UUID,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     try:
-        return revoke_consent(db, contact_id, channel_id)
+        return revoke_consent(
+            db,
+            contact_id,
+            channel_id,
+            current_user.id,
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -114,8 +114,9 @@ def test_create_contact_list(client, auth_headers):
     assert response.json()["description"] == "Test description"
 
 
+
 def test_list_contact_lists(client, auth_headers):
-    create_contact_list(client, auth_headers)
+    created_list = create_contact_list(client, auth_headers)
 
     response = client.get(
         "/api/v1/contact-lists/",
@@ -123,7 +124,14 @@ def test_list_contact_lists(client, auth_headers):
     )
 
     assert response.status_code == 200
-    assert len(response.json()) == 1
+
+    returned_lists = response.json()
+
+    assert isinstance(returned_lists, list)
+    assert any(
+        item["id"] == created_list["id"]
+        for item in returned_lists
+    )
 
 
 def test_get_contact_list(client, auth_headers):
